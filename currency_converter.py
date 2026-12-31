@@ -5,6 +5,7 @@ A production-ready command-line tool for currency and unit conversions.
 """
 
 import sys
+import math
 import json
 import argparse
 from typing import Dict, Tuple, Optional
@@ -41,10 +42,10 @@ class CurrencyConverter:
             with open(self.CACHE_FILE, 'r') as f:
                 data = json.load(f)
                 timestamp = datetime.fromisoformat(data['timestamp'])
-                if datetime.now() - timestamp < timedelta(seconds=self.CACHE_DURATION):
+                if timedelta(0) <= datetime.now() - timestamp < timedelta(seconds=self.CACHE_DURATION):
                     self.rates = data['rates']
                     self.last_update = timestamp
-        except (json.JSONDecodeError, KeyError, ValueError):
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             pass
 
     def _save_cache(self) -> None:
@@ -67,7 +68,7 @@ class CurrencyConverter:
             url = "https://api.exchangerate-api.com/v4/latest/USD"
             with urllib.request.urlopen(url, timeout=5) as response:
                 data = json.loads(response.read().decode())
-                if 'rates' in data:
+                if isinstance(data, dict) and isinstance(data.get('rates'), dict) and data['rates']:
                     self.rates = data['rates']
                     self.last_update = datetime.now()
                     self._save_cache()
@@ -78,11 +79,10 @@ class CurrencyConverter:
 
     def get_rates(self) -> Optional[Dict[str, float]]:
         """Get exchange rates, fetching from API if necessary."""
-        if self.rates is None:
+        if (self.rates is None or self.last_update is None or
+                not timedelta(0) <= datetime.now() - self.last_update < timedelta(seconds=self.CACHE_DURATION)):
             if not self._fetch_rates():
-                # Return empty rates if API fails and no cache
-                if self.rates is None:
-                    return None
+                return None
         return self.rates
 
     def convert(self, amount: float, from_currency: str, to_currency: str) -> Optional[float]:
@@ -99,19 +99,24 @@ class CurrencyConverter:
         if to_currency not in self.SUPPORTED_CURRENCIES:
             raise ValueError(f"Unsupported currency: {to_currency}")
 
+        if from_currency == to_currency:
+            return amount
+
         rates = self.get_rates()
-        if rates is None:
+        if not isinstance(rates, dict):
             return None
 
-        # Exchange rates are relative to USD
-        if from_currency == 'USD':
-            return amount * rates[to_currency]
-        elif to_currency == 'USD':
-            return amount / rates[from_currency]
-        else:
-            # Convert through USD
-            usd_amount = amount / rates[from_currency]
-            return usd_amount * rates[to_currency]
+        # USD is the base and need not be included in the response.
+        source = 1 if from_currency == 'USD' else rates.get(from_currency)
+        target = 1 if to_currency == 'USD' else rates.get(to_currency)
+        try:
+            for rate in (source, target):
+                if type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0:
+                    return None
+            result = amount / source * target
+        except OverflowError:
+            return None
+        return result if math.isfinite(result) else None
 
     def list_currencies(self) -> list:
         """Return sorted list of supported currencies."""
